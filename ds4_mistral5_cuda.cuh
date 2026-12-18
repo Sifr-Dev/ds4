@@ -196,6 +196,40 @@ __global__ void wr_write_kernel(float *R, const float *u, const float *u_add,
     }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+__global__ void wr_write_vec4_kernel(float * __restrict__ R, const float * __restrict__ u,
+        const float * __restrict__ u_add, const float * __restrict__ write_logit,
+        const float * __restrict__ retain_logit,
+        uint32_t T, uint32_t E, uint32_t WR, float max_forget) {
+    const uint32_t E4 = E >> 2u;
+    const uint32_t d4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (t >= T) return;
+    __shared__ float ww[8];
+    __shared__ float disc[8];
+    if (threadIdx.x < WR) {
+        ww[threadIdx.x] = 2.0f * sigmoidf(write_logit[threadIdx.x]);
+        disc[threadIdx.x] = 1.0f - max_forget * sigmoidf(-retain_logit[threadIdx.x]);
+    }
+    __syncthreads();
+    if (d4 >= E4) return;
+    float4 val = ((const float4 *)(u + (uint64_t)t * E))[d4];
+    if (u_add) {
+        const float4 a = ((const float4 *)(u_add + (uint64_t)t * E))[d4];
+        val.x += a.x; val.y += a.y; val.z += a.z; val.w += a.w;
+    }
+    float4 *Rt4 = (float4 *)(R + (uint64_t)t * WR * E);
+    for (uint32_t s = 0; s < WR; s++) {
+        const uint64_t idx = (uint64_t)s * E4 + d4;
+        const float4 r = Rt4[idx];
+        const float d = disc[s];
+        const float w = ww[s];
+        Rt4[idx] = make_float4(fmaf(w, val.x, d * r.x), fmaf(w, val.y, d * r.y),
+                               fmaf(w, val.z, d * r.z), fmaf(w, val.w, d * r.w));
+    }
+}
+#endif
+
 /* 4. Standalone RMSNorm */
 __global__ void rmsnorm_kernel(float *out, const float *x, const float *w,
         uint32_t T, uint32_t D, uint32_t dst_row_offset, float eps) {
@@ -514,6 +548,30 @@ __global__ void gdp_gated_rms_kernel(float *out, const float *o, const float *ga
     }
 }
 
+#ifndef __HIP_PLATFORM_AMD__
+/* 9b. Register-resident 1-warp-per-group gated RMSNorm for group_size == 64 (Nano/Flash).
+ * Eliminates the global out[] write+reread round-trip and block-wide barriers; uses
+ * 1 warp/block at small T (full SM occupancy) and 4 warps/block at large T (prefill). */
+template<uint32_t WARPS_PER_BLOCK>
+__global__ void gdp_gated_rms_warp64_kernel(float * __restrict__ out, const float * __restrict__ o,
+        const float * __restrict__ gate, const float * __restrict__ w,
+        uint32_t T, uint32_t n_groups, float eps) {
+    const uint32_t g = blockIdx.x * WARPS_PER_BLOCK + (threadIdx.x >> 5u);
+    const uint32_t t = blockIdx.y;
+    if (t >= T || g >= n_groups) return;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t base = ((uint64_t)t * n_groups + g) * 64u;
+    const float2 ov = ((const float2 *)(o + base))[lane];
+    const float2 gv = ((const float2 *)(gate + base))[lane];
+    const float2 wv = ((const float2 *)(w + (uint64_t)g * 64u))[lane];
+    const float v0 = ov.x * siluf(gv.x);
+    const float v1 = ov.y * siluf(gv.y);
+    const float ss = sum(v0 * v0 + v1 * v1);
+    const float inv = rsqrtf(ss * (1.0f / 64.0f) + eps);
+    ((float2 *)(out + base))[lane] = make_float2(v0 * inv * wv.x, v1 * inv * wv.y);
+}
+#endif
+
 /* 10. KV cache store */
 __global__ void kv_store_kernel(float *kv_k, float *kv_v,
         const float *k_in, const float *v_in,
@@ -703,6 +761,127 @@ __global__ void dsa_topk_kernel(int32_t *sel, float *scores,
         __syncthreads();
     }
 }
+
+#ifndef __HIP_PLATFORM_AMD__
+/* 11c. Fast deterministic DSA top-k selection for top_k > 64:
+ * - 8 per-warp shared histograms with __match_any_sync warp aggregation (eliminates
+ *   exponent-bucket atomic collisions on clustered indexer scores);
+ * - parallel ordered warp-ballot emission for both >thresh and ==thresh ties
+ *   (eliminates the serial tid==0 tie scan and emits indices in ascending order). */
+__global__ void dsa_topk_fast_kernel(int32_t * __restrict__ sel, const float * __restrict__ scores,
+        uint32_t T, uint32_t pos0_arg, const uint32_t *d_pos0,
+        uint32_t top_k, uint32_t stride) {
+    const uint32_t t = blockIdx.x;
+    if (t >= T) return;
+    const uint32_t pos0 = d_pos0 ? *d_pos0 : pos0_arg;
+    const uint32_t seq_len = pos0 + t + 1u;
+    if (seq_len <= top_k) return;
+    int32_t *dst = sel + (uint64_t)t * top_k;
+    const float *sc = scores + (uint64_t)t * stride;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t warp = tid >> 5u;
+
+    __shared__ uint32_t wh[8][256];
+    __shared__ uint32_t sh_prefix;
+    __shared__ uint32_t sh_need;
+    __shared__ uint32_t sh_gt_cnt;
+    __shared__ uint32_t sh_eq_base;
+    __shared__ uint32_t sh_warp_cnt[8];
+    if (tid == 0u) { sh_prefix = 0u; sh_need = top_k; sh_gt_cnt = 0u; }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        #pragma unroll
+        for (int w = 0; w < 8; w++) wh[w][tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = sh_prefix;
+        const uint32_t mask = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (uint32_t base = 0u; base < seq_len; base += 256u) {
+            const uint32_t j = base + tid;
+            const uint32_t u = (j < seq_len) ? f32_to_ord(sc[j]) : 0u;
+            const bool hit = (j < seq_len) && ((u & mask) == prefix);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
+            const uint32_t active = __ballot_sync(0xffffffffu, hit);
+            if (hit) {
+                const uint32_t bucket = (u >> shift) & 0xffu;
+                const uint32_t peers = __match_any_sync(active, bucket);
+                const uint32_t leader = (uint32_t)(__ffs(peers) - 1);
+                if (lane == leader) wh[warp][bucket] += (uint32_t)__popc(peers);
+            }
+            __syncwarp();
+#else
+            if (hit) atomicAdd(&wh[warp][(u >> shift) & 0xffu], 1u);
+#endif
+        }
+        __syncthreads();
+        wh[0][tid] = wh[0][tid] + wh[1][tid] + wh[2][tid] + wh[3][tid]
+                   + wh[4][tid] + wh[5][tid] + wh[6][tid] + wh[7][tid];
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t need = sh_need;
+            for (int b = 255; b >= 0; b--) {
+                const uint32_t c = wh[0][b];
+                if (c < need) {
+                    need -= c;
+                } else {
+                    sh_prefix = prefix | ((uint32_t)b << shift);
+                    sh_need = need;
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = sh_prefix;
+    /* Pass 1: parallel ordered emission of all indices strictly greater than threshold */
+    for (uint32_t base = 0u; base < seq_len; base += 256u) {
+        const uint32_t cur = sh_gt_cnt;
+        const uint32_t j = base + tid;
+        const bool gt = (j < seq_len) && (f32_to_ord(sc[j]) > thresh);
+        const uint32_t m_gt = __ballot_sync(0xffffffffu, gt);
+        if (lane == 0u) sh_warp_cnt[warp] = (uint32_t)__popc(m_gt);
+        __syncthreads();
+        uint32_t w_off = cur;
+        for (uint32_t w = 0u; w < warp; w++) w_off += sh_warp_cnt[w];
+        if (gt) {
+            const uint32_t pos = w_off + (uint32_t)__popc(m_gt & ((1u << lane) - 1u));
+            if (pos < top_k) dst[pos] = (int32_t)j;
+        }
+        if (tid == 0u) {
+            uint32_t blk_cnt = 0u;
+            for (int w = 0; w < 8; w++) blk_cnt += sh_warp_cnt[w];
+            sh_gt_cnt = cur + blk_cnt;
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) sh_eq_base = sh_gt_cnt;
+    __syncthreads();
+    /* Pass 2: parallel ordered emission of lowest-index ties == threshold */
+    for (uint32_t base = 0u; base < seq_len; base += 256u) {
+        const uint32_t cur = sh_eq_base;
+        if (cur >= top_k) break;
+        const uint32_t j = base + tid;
+        const bool eq = (j < seq_len) && (f32_to_ord(sc[j]) == thresh);
+        const uint32_t m_eq = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0u) sh_warp_cnt[warp] = (uint32_t)__popc(m_eq);
+        __syncthreads();
+        uint32_t w_off = cur;
+        for (uint32_t w = 0u; w < warp; w++) w_off += sh_warp_cnt[w];
+        if (eq) {
+            const uint32_t pos = w_off + (uint32_t)__popc(m_eq & ((1u << lane) - 1u));
+            if (pos < top_k) dst[pos] = (int32_t)j;
+        }
+        if (tid == 0u) {
+            uint32_t blk_cnt = 0u;
+            for (int w = 0; w < 8; w++) blk_cnt += sh_warp_cnt[w];
+            sh_eq_base = cur + blk_cnt;
+        }
+        __syncthreads();
+    }
+}
+#endif
 
 /* 12. Online-softmax NoPE MQA (dense or DSA sparse) */
 __global__ void attn_nope_mqa_kernel(float *out, const float *q,
@@ -1294,6 +1473,16 @@ extern "C" int ds4_gpu_m5_wr_write_tensor(
     const float *wl = (const float *)m5_gpu::weight_ptr(model_map, model_size, write_offset, (uint64_t)n_wr * sizeof(float));
     const float *rl = (const float *)m5_gpu::weight_ptr(model_map, model_size, retain_offset, (uint64_t)n_wr * sizeof(float));
     if (!wl || !rl) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if ((n_embd & 3u) == 0u &&
+        (((uintptr_t)R->ptr | (uintptr_t)u->ptr | (u_add ? (uintptr_t)u_add->ptr : 0u)) & 15u) == 0u) {
+        const dim3 grid(((n_embd >> 2u) + 255u) / 256u, n_tokens);
+        m5_gpu::wr_write_vec4_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
+            (float *)R->ptr, (const float *)u->ptr, u_add ? (const float *)u_add->ptr : NULL,
+            wl, rl, n_tokens, n_embd, n_wr, max_forget);
+        return m5_gpu::ok_launch("Mistral 5 wr_write vec4");
+    }
+#endif
     const dim3 grid((n_embd + 255u) / 256u, n_tokens);
     m5_gpu::wr_write_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)R->ptr, (const float *)u->ptr, u_add ? (const float *)u_add->ptr : NULL,
@@ -1382,7 +1571,7 @@ extern "C" int ds4_gpu_m5_gdp_scan_tensor(
         !m5_gpu::has_bytes(S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)) ||
         (S_snap_t0 && !m5_gpu::has_bytes(S_snap_t0, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float)))) return 0;
 #ifndef __HIP_PLATFORM_AMD__
-    if (n_tokens >= 32u && qk_head_dim == 128u && (v_head_dim & 7u) == 0u &&
+    if (n_tokens >= 2u && qk_head_dim == 128u && (v_head_dim & 7u) == 0u &&
         (v_heads % qk_heads) == 0u &&
         (((uintptr_t)q->ptr | (uintptr_t)k->ptr) & 15u) == 0u) {
         dim3 grid(v_heads, v_head_dim / 8u);
@@ -1415,6 +1604,23 @@ extern "C" int ds4_gpu_m5_gdp_gated_rms_tensor(
         !m5_gpu::has_bytes(gate, (uint64_t)n_tokens * total * sizeof(float))) return 0;
     const float *nw = (const float *)m5_gpu::weight_ptr(model_map, model_size, norm_offset, total * sizeof(float));
     if (!nw) return 0;
+#ifndef __HIP_PLATFORM_AMD__
+    if (group_size == 64u &&
+        (((uintptr_t)out->ptr | (uintptr_t)o->ptr | (uintptr_t)gate->ptr | (uintptr_t)nw) & 7u) == 0u) {
+        if (n_tokens >= 16u) {
+            const dim3 grid((n_groups + 3u) / 4u, n_tokens);
+            m5_gpu::gdp_gated_rms_warp64_kernel<4u><<<grid, 128, 0, m5_gpu::m5_stream()>>>(
+                (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
+                n_tokens, n_groups, eps);
+        } else {
+            const dim3 grid(n_groups, n_tokens);
+            m5_gpu::gdp_gated_rms_warp64_kernel<1u><<<grid, 32, 0, m5_gpu::m5_stream()>>>(
+                (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
+                n_tokens, n_groups, eps);
+        }
+        return m5_gpu::ok_launch("Mistral 5 gdp_gated_rms warp64");
+    }
+#endif
     const dim3 grid(n_groups, n_tokens);
     m5_gpu::gdp_gated_rms_kernel<<<grid, 256, 0, m5_gpu::m5_stream()>>>(
         (float *)out->ptr, (const float *)o->ptr, (const float *)gate->ptr, nw,
@@ -1470,6 +1676,13 @@ extern "C" int ds4_gpu_m5_dsa_select_tensor(
             n_tokens, pos0, m5_gpu::g_m5_d_pos0, idx_heads, idx_head_dim, top_k, stride);
         if (!m5_gpu::ok_launch("Mistral 5 dsa_scores")) return 0;
     }
+#ifndef __HIP_PLATFORM_AMD__
+    if (top_k > 64u) {
+        m5_gpu::dsa_topk_fast_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
+            (int32_t *)sel->ptr, (const float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
+        return m5_gpu::ok_launch("Mistral 5 dsa_topk fast");
+    }
+#endif
     m5_gpu::dsa_topk_kernel<<<n_tokens, 256, 0, m5_gpu::m5_stream()>>>(
         (int32_t *)sel->ptr, (float *)scores->ptr, n_tokens, pos0, m5_gpu::g_m5_d_pos0, top_k, stride);
     return m5_gpu::ok_launch("Mistral 5 dsa_topk");
